@@ -558,6 +558,7 @@ export const api = {
     setStored(STORAGE_KEYS.PRODUCTS, products);
 
     // Update customer due if applicable
+    let updatedCustomerDueAfterSale = newInvoice.dueAmount;
     if (newInvoice.dueAmount > 0) {
       const customers = getStored<Customer[]>(STORAGE_KEYS.CUSTOMERS, INITIAL_CUSTOMERS);
       let cust = customers.find((c) => c.mobile === newInvoice.customerMobile);
@@ -575,6 +576,7 @@ export const api = {
       }
       if (cust) {
         cust.totalDue += newInvoice.dueAmount;
+        updatedCustomerDueAfterSale = cust.totalDue;
         newInvoice.customerId = cust.id;
       }
       setStored(STORAGE_KEYS.CUSTOMERS, customers);
@@ -635,13 +637,56 @@ export const api = {
       }
     );
 
+    // Non-blocking Live Cloud Sync (runs strictly after local save succeeds)
+    cloudSyncService.enqueueSaleAfterSave(newInvoice);
+    if (newInvoice.dueAmount > 0) {
+      cloudSyncService.enqueueDueAfterSave({
+        entryId: `due_sale_${newInvoice.id}`,
+        timestamp: newInvoice.createdAt,
+        customerName: newInvoice.customerName,
+        phone: newInvoice.customerMobile || '',
+        entryType: 'বাকি তৈরি',
+        invoiceNo: newInvoice.invoiceNo,
+        amount: newInvoice.dueAmount,
+        method: '',
+        balanceAfter: updatedCustomerDueAfterSale,
+        note: `মেমো #${newInvoice.invoiceNo} বকেয়া`,
+      });
+    }
+
     return newInvoice;
   },
 
   async deleteInvoice(id: string): Promise<void> {
     let all = getStored<Invoice[]>(STORAGE_KEYS.INVOICES, INITIAL_INVOICES);
+    const deletedInvoice = all.find((i) => i.id === id);
     all = all.filter((i) => i.id !== id);
     setStored(STORAGE_KEYS.INVOICES, all);
+
+    // Non-blocking Live Cloud Sync for deleted/cancelled bill (same invoiceNo)
+    if (deletedInvoice) {
+      cloudSyncService.enqueueSaleAfterSave(deletedInvoice, { cancelled: true });
+      if ((deletedInvoice.dueAmount || 0) > 0) {
+        const customers = getStored<Customer[]>(STORAGE_KEYS.CUSTOMERS, INITIAL_CUSTOMERS);
+        const cust = customers.find(
+          (c) =>
+            (deletedInvoice.customerId && c.id === deletedInvoice.customerId) ||
+            (deletedInvoice.customerMobile && c.mobile === deletedInvoice.customerMobile)
+        );
+        cloudSyncService.enqueueDueAfterSave({
+          entryId: `due_cancel_${deletedInvoice.id}`,
+          timestamp: new Date().toISOString(),
+          customerName: deletedInvoice.customerName,
+          phone: deletedInvoice.customerMobile || cust?.mobile || '',
+          entryType: 'সংশোধন',
+          invoiceNo: deletedInvoice.invoiceNo,
+          amount: deletedInvoice.dueAmount,
+          method: '',
+          balanceAfter: cust ? cust.totalDue : 0,
+          note: `মেমো #${deletedInvoice.invoiceNo} বাতিল (Cancelled)`,
+        });
+      }
+    }
   },
 
   // TRANSACTIONS (/api/transactions)
@@ -689,9 +734,10 @@ export const api = {
     // Add transaction to ledger with double-entry accounting
     const transactions = getStored<Transaction[]>(STORAGE_KEYS.TRANSACTIONS, INITIAL_TRANSACTIONS);
     const referenceInvoice = note && (note.includes('TG-') || note.includes('INV')) ? note : undefined;
-    
+    const dueTxId = `tx_${Date.now()}_due`;
+
     transactions.unshift({
-      id: `tx_${Date.now()}_due`,
+      id: dueTxId,
       storeId,
       customerId,
       customerName: customers[index].name,
@@ -723,6 +769,20 @@ export const api = {
         hour12: true,
       }),
       paymentMethod,
+    });
+
+    // Non-blocking Live Cloud Sync for Due Payment (runs strictly after local save succeeds)
+    cloudSyncService.enqueueDueAfterSave({
+      entryId: dueTxId,
+      timestamp: txDate,
+      customerName: customers[index].name,
+      phone: customers[index].mobile || '',
+      entryType: 'বাকি আদায়',
+      invoiceNo: referenceInvoice || '',
+      amount,
+      method: paymentMethod,
+      balanceAfter: customers[index].totalDue,
+      note: note || 'বকেয়া খাতা আদায়',
     });
 
     return customers[index];
@@ -952,8 +1012,10 @@ export const api = {
       },
       ...core,
       autoSnapshots: storeSnapshots,
-      // Includes Web App URL & enabled toggle ONLY — Secret Key is NEVER exported
+      // Includes Web App URL & toggle checkboxes ONLY — Secret Key is NEVER exported
       cloudSync: cloudSyncService.getPublicSettingsForBackup(),
+      // Pending live bill/due outbox queue (contains NO secret keys)
+      liveSyncQueue: cloudSyncService.getLiveQueue(),
     };
   },
 
@@ -1079,6 +1141,10 @@ export const api = {
 
     if (backupObj.cloudSync && typeof backupObj.cloudSync === 'object') {
       cloudSyncService.restorePublicSettingsFromBackup(backupObj.cloudSync);
+    }
+
+    if (Array.isArray(backupObj.liveSyncQueue)) {
+      cloudSyncService.restoreLiveQueueFromBackup(backupObj.liveSyncQueue);
     }
 
     return true;

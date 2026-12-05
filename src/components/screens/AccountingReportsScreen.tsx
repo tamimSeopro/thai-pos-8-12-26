@@ -25,6 +25,7 @@ import {
   EyeOff,
   Cloud,
   AlertTriangle,
+  Upload,
 } from 'lucide-react';
 import { Invoice, Expense, Product, Customer, AutoReportSnapshot, Store, CloudSyncSettings } from '../../types';
 import { api } from '../../lib/api';
@@ -32,6 +33,7 @@ import { autoReportService } from '../../lib/autoReportService';
 import {
   cloudSyncService,
   isCloudSyncAdmin,
+  LIVE_QUEUE_UPDATED_EVENT,
   SNAPSHOTS_UPDATED_EVENT,
 } from '../../lib/cloudSyncService';
 import { usePermissions } from '../../context/PermissionsContext';
@@ -68,9 +70,22 @@ export const AccountingReportsScreen: React.FC = () => {
   const [showSyncSettingsForm, setShowSyncSettingsForm] = useState(false);
   const [syncUrlInput, setSyncUrlInput] = useState(() => cloudSyncService.getSettings().webAppUrl);
   const [syncSecretInput, setSyncSecretInput] = useState(() => cloudSyncService.getSettings().secretKey);
+  const [syncSalesInput, setSyncSalesInput] = useState(() => cloudSyncService.getSettings().syncSales);
+  const [syncDueInput, setSyncDueInput] = useState(() => cloudSyncService.getSettings().syncDue);
   const [showSecretKey, setShowSecretKey] = useState(false);
   const [sendingTest, setSendingTest] = useState(false);
   const [resendingId, setResendingId] = useState<string | null>(null);
+  const [liveQueueCount, setLiveQueueCount] = useState<number>(() =>
+    cloudSyncService.getLiveQueueCount()
+  );
+  const [flushingQueue, setFlushingQueue] = useState(false);
+  const [uploadingInitial, setUploadingInitial] = useState(false);
+  const [initialUploadProgress, setInitialUploadProgress] = useState<{
+    sent: number;
+    total: number;
+    batchIndex: number;
+    totalBatches: number;
+  } | null>(null);
 
 
   // Full Financial Report Print Modal
@@ -195,6 +210,8 @@ export const AccountingReportsScreen: React.FC = () => {
       {
         webAppUrl: syncUrlInput,
         secretKey: syncSecretInput,
+        syncSales: syncSalesInput,
+        syncDue: syncDueInput,
       },
       role
     );
@@ -202,15 +219,58 @@ export const AccountingReportsScreen: React.FC = () => {
       setCloudSettings(res.settings);
       setSyncUrlInput(res.settings.webAppUrl);
       setSyncSecretInput(res.settings.secretKey);
+      setSyncSalesInput(res.settings.syncSales);
+      setSyncDueInput(res.settings.syncDue);
       setShowSyncSettingsForm(false);
       showAutoToast(res.message, 'success');
       if (res.settings.enabled && res.settings.secretKey.trim()) {
         void cloudSyncService.retryPendingSnapshots().then(() => {
           setAutoSnapshots(autoReportService.getSnapshots(activeStoreId));
         });
+        void cloudSyncService.flushLiveQueue().then(() => {
+          setLiveQueueCount(cloudSyncService.getLiveQueueCount());
+        });
       }
     } else {
       showAutoToast(res.message, 'error');
+    }
+  };
+
+  const handleFlushLiveQueue = async () => {
+    if (!isCloudSyncAdmin(role)) return;
+    setFlushingQueue(true);
+    try {
+      const res = await cloudSyncService.flushLiveQueueManually(role);
+      setLiveQueueCount(res.remaining);
+      showAutoToast(res.message, res.success ? 'success' : 'error', 4500);
+    } finally {
+      setFlushingQueue(false);
+    }
+  };
+
+  const handleInitialUpload = async () => {
+    if (!isCloudSyncAdmin(role) || uploadingInitial) return;
+    setUploadingInitial(true);
+    setInitialUploadProgress(null);
+    try {
+      const [storeInvoices, storeCustomers, storeTransactions] = await Promise.all([
+        api.getInvoices(activeStoreId),
+        api.getCustomers(activeStoreId),
+        api.getTransactions(activeStoreId),
+      ]);
+      const res = await cloudSyncService.uploadInitialBatch(
+        {
+          invoices: storeInvoices,
+          customers: storeCustomers,
+          transactions: storeTransactions,
+        },
+        role,
+        (prog) => setInitialUploadProgress(prog)
+      );
+      showAutoToast(res.message, res.success ? 'success' : 'error', 6000);
+    } finally {
+      setUploadingInitial(false);
+      setTimeout(() => setInitialUploadProgress(null), 3000);
     }
   };
 
@@ -241,13 +301,20 @@ export const AccountingReportsScreen: React.FC = () => {
     loadData();
   }, [activeStoreId]);
 
-  // Refresh snapshot list live if background cloud sync completes
+  // Refresh snapshot list & live outbox counter if background cloud sync updates them
   useEffect(() => {
     const handleSnapshotsUpdated = () => {
       setAutoSnapshots(autoReportService.getSnapshots(activeStoreId));
     };
+    const handleLiveQueueUpdated = () => {
+      setLiveQueueCount(cloudSyncService.getLiveQueueCount());
+    };
     window.addEventListener(SNAPSHOTS_UPDATED_EVENT, handleSnapshotsUpdated);
-    return () => window.removeEventListener(SNAPSHOTS_UPDATED_EVENT, handleSnapshotsUpdated);
+    window.addEventListener(LIVE_QUEUE_UPDATED_EVENT, handleLiveQueueUpdated);
+    return () => {
+      window.removeEventListener(SNAPSHOTS_UPDATED_EVENT, handleSnapshotsUpdated);
+      window.removeEventListener(LIVE_QUEUE_UPDATED_EVENT, handleLiveQueueUpdated);
+    };
   }, [activeStoreId]);
 
   // ESC Key listener to close active PDF / Report modals
@@ -1734,17 +1801,54 @@ export const AccountingReportsScreen: React.FC = () => {
                     ⚠ সিক্রেট কী সেট করা হয়নি
                   </span>
                 )}
+
+                {/* Pending Live Bill/Due Queue Counter */}
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold ${
+                    liveQueueCount > 0
+                      ? 'bg-amber-500/15 border-amber-500/35 text-amber-300'
+                      : 'bg-slate-900 border-slate-800 text-slate-400'
+                  }`}
+                >
+                  <span>বিল/বকেয়া পাঠানো বাকি: {liveQueueCount}</span>
+                </span>
               </div>
 
-              {/* Admin-Only Sync Settings & Test Controls */}
+              {/* Admin-Only Sync Settings, Flush Queue, Initial Upload & Test Controls */}
               {canManageCloudSync && (
                 <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={handleFlushLiveQueue}
+                    disabled={flushingQueue || liveQueueCount === 0 || !cloudSettings.secretKey.trim()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-50 disabled:cursor-not-allowed border border-emerald-500/35 text-emerald-300 text-[11px] font-bold transition"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${flushingQueue ? 'animate-spin' : ''}`} />
+                    <span>{flushingQueue ? 'পাঠানো হচ্ছে...' : 'এখনই পাঠান'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleInitialUpload}
+                    disabled={uploadingInitial || !cloudSettings.secretKey.trim()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-50 disabled:cursor-not-allowed border border-amber-500/35 text-amber-300 text-[11px] font-bold transition"
+                  >
+                    <Upload className={`w-3.5 h-3.5 ${uploadingInitial ? 'animate-bounce' : ''}`} />
+                    <span>
+                      {uploadingInitial
+                        ? 'আপলোড হচ্ছে...'
+                        : 'আগের সব বিল ও বকেয়া Sheet-এ পাঠান (Initial Upload)'}
+                    </span>
+                  </button>
+
                   <button
                     type="button"
                     onClick={() => {
                       const latest = cloudSyncService.getSettings();
                       setSyncUrlInput(latest.webAppUrl);
                       setSyncSecretInput(latest.secretKey);
+                      setSyncSalesInput(latest.syncSales);
+                      setSyncDueInput(latest.syncDue);
                       setShowSyncSettingsForm((prev) => !prev);
                     }}
                     className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition ${
@@ -1769,6 +1873,32 @@ export const AccountingReportsScreen: React.FC = () => {
                 </div>
               )}
             </div>
+
+            {/* Initial Upload Progress Bar (Admin-Only) */}
+            {canManageCloudSync && initialUploadProgress && (
+              <div className="px-4 py-2.5 bg-slate-950 border-b border-slate-800 space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] font-semibold">
+                  <span className="text-amber-300">
+                    ব্যাচ আপলোড চলছে ({initialUploadProgress.batchIndex}/{initialUploadProgress.totalBatches} ব্যাচ)
+                  </span>
+                  <span className="font-mono text-slate-300">
+                    {initialUploadProgress.sent} / {initialUploadProgress.total} রেকর্ড
+                  </span>
+                </div>
+                <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-emerald-500 transition-all duration-300"
+                    style={{
+                      width: `${
+                        initialUploadProgress.total > 0
+                          ? Math.round((initialUploadProgress.sent / initialUploadProgress.total) * 100)
+                          : 0
+                      }%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
 
             {/* Collapsible Admin-Only Cloud Sync Settings Form */}
             {canManageCloudSync && showSyncSettingsForm && (
@@ -1813,6 +1943,29 @@ export const AccountingReportsScreen: React.FC = () => {
                       </button>
                     </div>
                   </div>
+                </div>
+
+                {/* Live Bill & Due Sync Checkboxes */}
+                <div className="flex flex-wrap items-center gap-4 pt-1">
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={syncSalesInput}
+                      onChange={(e) => setSyncSalesInput(e.target.checked)}
+                      className="w-4 h-4 rounded border-slate-600 bg-slate-900 accent-emerald-500"
+                    />
+                    <span>প্রতিটি POS বিল Google Sheet-এ পাঠান</span>
+                  </label>
+
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={syncDueInput}
+                      onChange={(e) => setSyncDueInput(e.target.checked)}
+                      className="w-4 h-4 rounded border-slate-600 bg-slate-900 accent-emerald-500"
+                    />
+                    <span>বকেয়া এন্ট্রি Google Sheet-এ পাঠান</span>
+                  </label>
                 </div>
 
                 <div className="flex items-center justify-end gap-2">

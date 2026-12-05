@@ -81,24 +81,34 @@ const MainLayout: React.FC = () => {
     ogUrl.content = canonicalHref;
   }, []);
 
-  // Retry pending Google Apps Script snapshot syncs on app open, window "online", and every 15 minutes
+  // Retry pending snapshot syncs (15 min) and live bill/due outbox (5 min) on app open & window "online"
   useEffect(() => {
     if (!currentUser) return;
 
     // Ensure legacy snapshots without syncStatus are silently marked "synced" first
     autoReportService.getSnapshots();
 
-    const runRetry = () => {
+    const runSnapshotRetry = () => {
       void cloudSyncService.retryPendingSnapshots();
     };
+    const runLiveQueueRetry = () => {
+      void cloudSyncService.flushLiveQueue();
+    };
+    const handleOnline = () => {
+      runSnapshotRetry();
+      runLiveQueueRetry();
+    };
 
-    runRetry();
-    window.addEventListener('online', runRetry);
-    const intervalId = window.setInterval(runRetry, 15 * 60 * 1000);
+    runSnapshotRetry();
+    runLiveQueueRetry();
+    window.addEventListener('online', handleOnline);
+    const snapshotIntervalId = window.setInterval(runSnapshotRetry, 15 * 60 * 1000);
+    const liveQueueIntervalId = window.setInterval(runLiveQueueRetry, 5 * 60 * 1000);
 
     return () => {
-      window.removeEventListener('online', runRetry);
-      window.clearInterval(intervalId);
+      window.removeEventListener('online', handleOnline);
+      window.clearInterval(snapshotIntervalId);
+      window.clearInterval(liveQueueIntervalId);
     };
   }, [currentUser]);
 

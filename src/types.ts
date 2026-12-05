@@ -184,6 +184,62 @@ export interface CloudSyncSettings {
   webAppUrl: string;
   secretKey: string;
   enabled: boolean;
+  syncSales: boolean;
+  syncDue: boolean;
+}
+
+export interface LiveSyncSaleItem {
+  name: string;
+  qty: number;
+  unit: string;
+  price: number;
+  total: number;
+}
+
+export interface LiveSyncSaleRecord {
+  type: 'sale';
+  invoiceNo: string;
+  date: string;
+  time: string;
+  customerName: string;
+  phone: string;
+  customerType: string;
+  items: LiveSyncSaleItem[];
+  subtotal: number;
+  discount: number;
+  total: number;
+  paid: number;
+  due: number;
+  paymentMethod: string;
+  status: string;
+  soldBy: string;
+  note: string;
+}
+
+export type LiveDueEntryType = 'বাকি তৈরি' | 'বাকি আদায়' | 'সংশোধন';
+
+export interface LiveSyncDueRecord {
+  type: 'due';
+  entryId: string;
+  date: string;
+  time: string;
+  customerName: string;
+  phone: string;
+  entryType: LiveDueEntryType;
+  invoiceNo: string;
+  amount: number;
+  method: string;
+  balanceAfter: number;
+  note: string;
+  recordedBy: string;
+}
+
+export type LiveSyncRecord = LiveSyncSaleRecord | LiveSyncDueRecord;
+
+export interface LiveSyncQueueItem {
+  queueKey: string;
+  queuedAt: string;
+  record: LiveSyncRecord;
 }
 
 export interface AutoReportSnapshot {
