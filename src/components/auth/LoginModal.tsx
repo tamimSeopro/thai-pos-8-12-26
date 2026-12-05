@@ -17,8 +17,13 @@ import {
 import { usePermissions } from '../../context/PermissionsContext';
 import { useLanguage } from '../../context/LanguageContext';
 import { get2FASetupDetails } from '../../lib/authService';
+import type { LegalTab } from '../common/LegalModal';
 
-export const LoginModal: React.FC = () => {
+interface LoginModalProps {
+  onOpenLegal?: (tab: LegalTab) => void;
+}
+
+export const LoginModal: React.FC<LoginModalProps> = ({ onOpenLegal }) => {
   const { loginWithCredentials, verify2FA } = usePermissions();
   const { language, toggleLanguage, t } = useLanguage();
 
@@ -391,6 +396,26 @@ export const LoginModal: React.FC = () => {
                 {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : t('verifyButton')}
               </button>
             </form>
+          )}
+
+          {onOpenLegal && (
+            <div className="pt-4 mt-4 border-t border-slate-800/80 flex items-center justify-center gap-4 text-[11px] text-slate-500">
+              <button
+                type="button"
+                onClick={() => onOpenLegal('privacy')}
+                className="hover:text-emerald-400 transition"
+              >
+                {language === 'bn' ? 'গোপনীয়তা নীতি' : 'Privacy Policy'}
+              </button>
+              <span aria-hidden="true">•</span>
+              <button
+                type="button"
+                onClick={() => onOpenLegal('terms')}
+                className="hover:text-emerald-400 transition"
+              >
+                {language === 'bn' ? 'ব্যবহারের শর্তাবলী' : 'Terms of Service'}
+              </button>
+            </div>
           )}
         </div>
       </div>

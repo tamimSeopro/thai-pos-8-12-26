@@ -11,6 +11,7 @@
 
 import { User, Role, PermissionFlags, Store } from '../types';
 import { api } from './api';
+import { getSupabaseClient } from './supabaseClient';
 import {
   generateTotpSecret,
   verifyTotpCode,
@@ -54,19 +55,69 @@ export const DEFAULT_FULL_PERMISSIONS: PermissionFlags = {
   canDeleteInvoice: true,
 };
 
-// Cryptographic Password Hashing Helpers
+// Cryptographic Password Hashing Helpers (PBKDF2-SHA256 with 100,000 iterations)
+const PBKDF2_ITERATIONS = 100_000;
+const PBKDF2_PREFIX = `pbkdf2$${PBKDF2_ITERATIONS}$`;
+
 export function generateSalt(length = 16): string {
   const array = new Uint8Array(length);
   crypto.getRandomValues(array);
   return Array.from(array, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export async function hashPassword(password: string, salt: string): Promise<string> {
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+async function legacySha256Hash(password: string, salt: string): Promise<string> {
   const encoder = new TextEncoder();
   const data = encoder.encode(salt + ':$THAI_GLASS_POS_SECRET$:' + password);
   const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
+  return bytesToHex(new Uint8Array(hashBuffer));
+}
+
+export async function hashPassword(password: string, salt: string): Promise<string> {
+  const encoder = new TextEncoder();
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(password),
+    { name: 'PBKDF2' },
+    false,
+    ['deriveBits']
+  );
+  const derivedBits = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt: encoder.encode(salt),
+      iterations: PBKDF2_ITERATIONS,
+      hash: 'SHA-256',
+    },
+    keyMaterial,
+    256
+  );
+  return PBKDF2_PREFIX + bytesToHex(new Uint8Array(derivedBits));
+}
+
+async function verifyPasswordHash(
+  password: string,
+  salt: string,
+  storedHash: string
+): Promise<{ valid: boolean; needsUpgrade: boolean }> {
+  if (storedHash.startsWith('pbkdf2$')) {
+    const computed = await hashPassword(password, salt);
+    return { valid: constantTimeEqual(computed, storedHash), needsUpgrade: false };
+  }
+  const legacyComputed = await legacySha256Hash(password, salt);
+  return { valid: constantTimeEqual(legacyComputed, storedHash), needsUpgrade: true };
 }
 
 /**
@@ -271,10 +322,10 @@ export async function authenticateUser(
     };
   }
 
-  // Compute Password Hash
-  const computedHash = await hashPassword(passwordInput, user.passwordSalt);
+  // Verify Password Hash (PBKDF2-SHA256 with automatic upgrade from legacy hashes)
+  const verification = await verifyPasswordHash(passwordInput, user.passwordSalt, user.passwordHash);
 
-  if (computedHash !== user.passwordHash) {
+  if (!verification.valid) {
     // Password Mismatch!
     const failed = (user.failedLoginAttempts || 0) + 1;
     users[userIndex].failedLoginAttempts = failed;
@@ -303,9 +354,14 @@ export async function authenticateUser(
     }
   }
 
-  // Password Success! Reset Lockout Counter
+  // Password Success! Reset Lockout Counter & upgrade legacy hash if needed
   users[userIndex].failedLoginAttempts = 0;
   users[userIndex].lockoutUntil = null;
+  if (verification.needsUpgrade) {
+    const upgradedSalt = generateSalt();
+    users[userIndex].passwordSalt = upgradedSalt;
+    users[userIndex].passwordHash = await hashPassword(passwordInput, upgradedSalt);
+  }
 
   // Ensure user has twoFactorSecret if 2FA enabled
   if (user.twoFactorEnabled && !user.twoFactorSecret) {
@@ -555,24 +611,36 @@ export async function provisionSupabaseAdminUser(params: {
   storeId?: string;
 }) {
   try {
+    const supabase = getSupabaseClient();
+    const sessionRes = supabase ? await supabase.auth.getSession() : null;
+    const accessToken = sessionRes?.data?.session?.access_token;
+
+    // Only invoke remote cloud provisioning when an authenticated Supabase admin session is active
+    if (!accessToken) {
+      return null;
+    }
+
     const res = await fetch('/api/admin/create-user', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+        'X-Requested-With': 'XMLHttpRequest',
+      },
       body: JSON.stringify({
         email: `${params.username.toLowerCase()}@thaiglasspos.local`,
         username: params.username,
         password: params.passwordInput,
-        role: params.role,
+        role: params.role === 'store_admin' ? 'store_admin' : 'moderator',
         storeId: params.storeId,
         name: params.name,
       }),
     });
     if (res.ok) {
-      const data = await res.json();
-      return data;
+      return await res.json();
     }
   } catch (err) {
-    console.warn('Server endpoint /api/admin/create-user call warning:', err);
+    console.warn('Cloud admin provisioning skipped:', err);
   }
   return null;
 }

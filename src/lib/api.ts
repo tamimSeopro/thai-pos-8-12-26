@@ -8,8 +8,10 @@ import {
   Store,
   User,
   AuditLog,
+  AutoReportSnapshot,
 } from '../types';
 import { addNotification, addPaymentNotification } from './notificationService';
+import { cloudSyncService } from './cloudSyncService';
 
 /**
  * Single typed API client for Thai Glass POS REST endpoints
@@ -892,29 +894,193 @@ export const api = {
   },
 
   // BACKUP & RESET (/api/database)
+  async computeBackupChecksum(payload: {
+    products: Product[];
+    invoices: Invoice[];
+    customers: Customer[];
+    stockArrivals: StockArrival[];
+    expenses: Expense[];
+    transactions: Transaction[];
+  }): Promise<string> {
+    const serialized = JSON.stringify(payload);
+    const buffer = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(serialized));
+    return Array.from(new Uint8Array(buffer))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  },
+
   async exportFullBackup(storeId: string) {
-    const data = {
-      version: '1.0',
-      exportedAt: new Date().toISOString(),
-      storeId,
+    const core = {
       products: await this.getProducts(storeId),
       invoices: await this.getInvoices(storeId),
       customers: await this.getCustomers(storeId),
       stockArrivals: await this.getStockArrivals(storeId),
       expenses: await this.getExpenses(storeId),
+      transactions: await this.getTransactions(storeId),
     };
-    return data;
+    const checksum = await this.computeBackupChecksum(core);
+    let storeSnapshots: AutoReportSnapshot[] = [];
+    try {
+      const rawSnaps = localStorage.getItem('thai_pos_auto_snapshots_v1');
+      if (rawSnaps) {
+        const parsedSnaps: AutoReportSnapshot[] = JSON.parse(rawSnaps);
+        if (Array.isArray(parsedSnaps)) {
+          storeSnapshots = parsedSnaps
+            .filter((s) => s && s.storeId === storeId)
+            .map((s) => ({
+              ...s,
+              syncStatus: s.syncStatus || 'synced',
+            }));
+        }
+      }
+    } catch {
+      storeSnapshots = [];
+    }
+
+    return {
+      version: '2.0',
+      exportedAt: new Date().toISOString(),
+      storeId,
+      checksum,
+      summary: {
+        products: core.products.length,
+        invoices: core.invoices.length,
+        customers: core.customers.length,
+        stockArrivals: core.stockArrivals.length,
+        expenses: core.expenses.length,
+        transactions: core.transactions.length,
+      },
+      ...core,
+      autoSnapshots: storeSnapshots,
+      // Includes Web App URL & enabled toggle ONLY — Secret Key is NEVER exported
+      cloudSync: cloudSyncService.getPublicSettingsForBackup(),
+    };
+  },
+
+  async validateBackupPayload(backupObj: any): Promise<{
+    valid: boolean;
+    checksumVerified: boolean;
+    error?: string;
+    summary?: {
+      products: number;
+      invoices: number;
+      customers: number;
+      stockArrivals: number;
+      expenses: number;
+      transactions: number;
+      exportedAt?: string;
+    };
+  }> {
+    if (!backupObj || typeof backupObj !== 'object' || Array.isArray(backupObj)) {
+      return { valid: false, checksumVerified: false, error: 'ভুল ব্যাকআপ ফরম্যাট (JSON অবজেক্ট হতে হবে)' };
+    }
+
+    const arrayKeys = ['products', 'invoices', 'customers', 'stockArrivals', 'expenses'] as const;
+    for (const key of arrayKeys) {
+      if (backupObj[key] !== undefined && !Array.isArray(backupObj[key])) {
+        return { valid: false, checksumVerified: false, error: `ফিল্ড "${key}" সঠিক অ্যারে ফরম্যাটে নেই` };
+      }
+    }
+    if (backupObj.transactions !== undefined && !Array.isArray(backupObj.transactions)) {
+      return { valid: false, checksumVerified: false, error: 'ফিল্ড "transactions" সঠিক অ্যারে ফরম্যাটে নেই' };
+    }
+
+    const hasAnyData = [...arrayKeys, 'transactions' as const].some((k) => Array.isArray(backupObj[k]));
+    if (!hasAnyData) {
+      return { valid: false, checksumVerified: false, error: 'ব্যাকআপ ফাইলে কোনো বৈধ স্টোর ডেটা পাওয়া যায়নি' };
+    }
+
+    let checksumVerified = false;
+    if (typeof backupObj.checksum === 'string' && backupObj.checksum.length === 64) {
+      const expected = await this.computeBackupChecksum({
+        products: backupObj.products || [],
+        invoices: backupObj.invoices || [],
+        customers: backupObj.customers || [],
+        stockArrivals: backupObj.stockArrivals || [],
+        expenses: backupObj.expenses || [],
+        transactions: backupObj.transactions || [],
+      });
+      if (expected !== backupObj.checksum) {
+        return {
+          valid: false,
+          checksumVerified: false,
+          error: 'ব্যাকআপ ফাইলের SHA-256 চেকসাম মেলেনি (ফাইলটি ক্ষতিগ্রস্ত বা পরিবর্তিত হতে পারে)',
+        };
+      }
+      checksumVerified = true;
+    }
+
+    return {
+      valid: true,
+      checksumVerified,
+      summary: {
+        products: Array.isArray(backupObj.products) ? backupObj.products.length : 0,
+        invoices: Array.isArray(backupObj.invoices) ? backupObj.invoices.length : 0,
+        customers: Array.isArray(backupObj.customers) ? backupObj.customers.length : 0,
+        stockArrivals: Array.isArray(backupObj.stockArrivals) ? backupObj.stockArrivals.length : 0,
+        expenses: Array.isArray(backupObj.expenses) ? backupObj.expenses.length : 0,
+        transactions: Array.isArray(backupObj.transactions) ? backupObj.transactions.length : 0,
+        exportedAt: typeof backupObj.exportedAt === 'string' ? backupObj.exportedAt : undefined,
+      },
+    };
   },
 
   async restoreFullBackup(backupObj: any, storeId: string) {
-    if (!backupObj || typeof backupObj !== 'object') {
-      throw new Error('Invalid JSON backup file');
+    if (!storeId) {
+      throw new Error('Active store ID is required for restore');
     }
-    if (backupObj.products) setStored(STORAGE_KEYS.PRODUCTS, backupObj.products);
-    if (backupObj.invoices) setStored(STORAGE_KEYS.INVOICES, backupObj.invoices);
-    if (backupObj.customers) setStored(STORAGE_KEYS.CUSTOMERS, backupObj.customers);
-    if (backupObj.stockArrivals) setStored(STORAGE_KEYS.STOCK_ARRIVALS, backupObj.stockArrivals);
-    if (backupObj.expenses) setStored(STORAGE_KEYS.EXPENSES, backupObj.expenses);
+    const validation = await this.validateBackupPayload(backupObj);
+    if (!validation.valid) {
+      throw new Error(validation.error || 'Invalid JSON backup file');
+    }
+
+    const replaceForStore = <T extends { storeId?: string }>(
+      storageKey: string,
+      fallback: T[],
+      incoming: T[] | undefined
+    ) => {
+      if (!Array.isArray(incoming)) return;
+      const existing = getStored<T[]>(storageKey, fallback);
+      const otherStores = existing.filter((item) => item.storeId !== storeId);
+      const scopedIncoming = incoming.map((item) => ({ ...item, storeId }));
+      setStored(storageKey, [...otherStores, ...scopedIncoming]);
+    };
+
+    replaceForStore<Product>(STORAGE_KEYS.PRODUCTS, INITIAL_PRODUCTS, backupObj.products);
+    replaceForStore<Invoice>(STORAGE_KEYS.INVOICES, INITIAL_INVOICES, backupObj.invoices);
+    replaceForStore<Customer>(STORAGE_KEYS.CUSTOMERS, INITIAL_CUSTOMERS, backupObj.customers);
+    replaceForStore<StockArrival>(STORAGE_KEYS.STOCK_ARRIVALS, INITIAL_STOCK_ARRIVALS, backupObj.stockArrivals);
+    replaceForStore<Expense>(STORAGE_KEYS.EXPENSES, INITIAL_EXPENSES, backupObj.expenses);
+    replaceForStore<Transaction>(STORAGE_KEYS.TRANSACTIONS, INITIAL_TRANSACTIONS, backupObj.transactions);
+
+    // Optional additive fields (old backups without these import cleanly without errors)
+    if (Array.isArray(backupObj.autoSnapshots)) {
+      try {
+        const rawSnaps = localStorage.getItem('thai_pos_auto_snapshots_v1');
+        const existingSnaps: AutoReportSnapshot[] = rawSnaps ? JSON.parse(rawSnaps) : [];
+        const otherStoreSnaps = Array.isArray(existingSnaps)
+          ? existingSnaps.filter((s) => s && s.storeId !== storeId)
+          : [];
+        const restoredStoreSnaps = backupObj.autoSnapshots
+          .filter((s: any) => s && typeof s === 'object' && s.id)
+          .map((s: AutoReportSnapshot) => ({
+            ...s,
+            storeId,
+            syncStatus: s.syncStatus === 'pending' ? ('pending' as const) : ('synced' as const),
+          }));
+        localStorage.setItem(
+          'thai_pos_auto_snapshots_v1',
+          JSON.stringify([...otherStoreSnaps, ...restoredStoreSnaps])
+        );
+      } catch (err) {
+        console.warn('Skipped restoring autoSnapshots:', err);
+      }
+    }
+
+    if (backupObj.cloudSync && typeof backupObj.cloudSync === 'object') {
+      cloudSyncService.restorePublicSettingsFromBackup(backupObj.cloudSync);
+    }
+
     return true;
   },
 

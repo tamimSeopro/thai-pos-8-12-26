@@ -20,6 +20,17 @@ export const BackupResetScreen: React.FC = () => {
   const [resetConfirmInput, setResetConfirmInput] = useState('');
   const [restoreConfirmModal, setRestoreConfirmModal] = useState(false);
   const [selectedBackupFile, setSelectedBackupFile] = useState<File | null>(null);
+  const [parsedBackupPayload, setParsedBackupPayload] = useState<any>(null);
+  const [backupPreview, setBackupPreview] = useState<{
+    checksumVerified: boolean;
+    products: number;
+    invoices: number;
+    customers: number;
+    stockArrivals: number;
+    expenses: number;
+    transactions: number;
+    exportedAt?: string;
+  } | null>(null);
   const [statusMsg, setStatusMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null
   );
@@ -40,41 +51,60 @@ export const BackupResetScreen: React.FC = () => {
 
       setStatusMsg({
         type: 'success',
-        text: 'সম্পূর্ণ ডাটাবেস ব্যাকআপ JSON ফাইল হিসেবে ডাউনলোড হয়েছে!',
+        text: 'SHA-256 ভেরিফায়েড সম্পূর্ণ ডাটাবেস ব্যাকআপ JSON ফাইল হিসেবে ডাউনলোড হয়েছে!',
       });
-    } catch (e) {
+    } catch {
       setStatusMsg({ type: 'error', text: 'ব্যাকআপ তৈরিতে সমস্যা হয়েছে' });
     }
   };
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files[0]) {
-      setSelectedBackupFile(e.target.files[0]);
-      setRestoreConfirmModal(true);
-    }
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = async (event) => {
+      try {
+        const json = JSON.parse(event.target?.result as string);
+        const validation = await api.validateBackupPayload(json);
+        if (!validation.valid || !validation.summary) {
+          setStatusMsg({
+            type: 'error',
+            text: validation.error || 'ব্যাকআপ ফাইলটি বৈধ নয়!',
+          });
+          return;
+        }
+        setSelectedBackupFile(file);
+        setParsedBackupPayload(json);
+        setBackupPreview({
+          checksumVerified: validation.checksumVerified,
+          ...validation.summary,
+        });
+        setRestoreConfirmModal(true);
+        setStatusMsg(null);
+      } catch {
+        setStatusMsg({ type: 'error', text: 'ভুল JSON ফরম্যাট ফাইল! অনুগ্রহ করে সঠিক ব্যাকআপ ফাইল নির্বাচন করুন।' });
+      }
+    };
+    reader.readAsText(file);
   };
 
   const executeRestore = async () => {
-    if (!selectedBackupFile) return;
+    if (!parsedBackupPayload) return;
     try {
-      const reader = new FileReader();
-      reader.onload = async (event) => {
-        try {
-          const json = JSON.parse(event.target?.result as string);
-          await api.restoreFullBackup(json, activeStoreId);
-          setStatusMsg({
-            type: 'success',
-            text: 'ব্যাকআপ ফাইল থেকে সকল তথ্য সফলভাবে রিস্টোর করা হয়েছে!',
-          });
-          setRestoreConfirmModal(false);
-          setSelectedBackupFile(null);
-        } catch (e) {
-          setStatusMsg({ type: 'error', text: 'ভুল JSON ফরম্যাট ফাইল!' });
-        }
-      };
-      reader.readAsText(selectedBackupFile);
-    } catch (e) {
-      setStatusMsg({ type: 'error', text: 'রিস্টোর করতে ব্যর্থ হয়েছে' });
+      await api.restoreFullBackup(parsedBackupPayload, activeStoreId);
+      setStatusMsg({
+        type: 'success',
+        text: `${activeStoreName}-এর জন্য ব্যাকআপ ফাইল থেকে সকল তথ্য নিরাপদে রিস্টোর করা হয়েছে!`,
+      });
+      setRestoreConfirmModal(false);
+      setSelectedBackupFile(null);
+      setParsedBackupPayload(null);
+      setBackupPreview(null);
+    } catch (e: any) {
+      setStatusMsg({ type: 'error', text: e?.message || 'রিস্টোর করতে ব্যর্থ হয়েছে' });
+      setRestoreConfirmModal(false);
     }
   };
 
@@ -217,11 +247,47 @@ export const BackupResetScreen: React.FC = () => {
               <h3 className="text-base font-bold text-slate-100">ব্যাকআপ রিস্টোর নিশ্চিতকরণ</h3>
             </div>
             <p className="text-xs text-slate-300 leading-relaxed">
-              আপনি কি নিশ্চিত যে আপনার সিলেক্ট করা ফাইল (<strong>{selectedBackupFile?.name}</strong>) থেকে ডাটা রিস্টোর করতে চান? এটি বর্তমান ইনভেন্টরি ও মেমো হিস্ট্রি প্রতিস্থাপন করবে।
+              আপনি কি নিশ্চিত যে আপনার সিলেক্ট করা ফাইল (<strong>{selectedBackupFile?.name}</strong>) থেকে শুধুমাত্র <strong>{activeStoreName}</strong>-এর ডাটা রিস্টোর করতে চান?
             </p>
+            {backupPreview && (
+              <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-2 text-[11px]">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400 flex items-center gap-1.5">
+                    <FileJson className="w-3.5 h-3.5 text-amber-400" />
+                    ফাইল যাচাইকরণ
+                  </span>
+                  <span
+                    className={`inline-flex items-center gap-1 font-semibold ${
+                      backupPreview.checksumVerified ? 'text-emerald-400' : 'text-amber-300'
+                    }`}
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    {backupPreview.checksumVerified ? 'SHA-256 ভেরিফায়েড' : 'লিগ্যাসি ফরম্যাট বৈধ'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2 pt-1 text-slate-300">
+                  <div className="bg-slate-900 rounded-lg p-2 text-center">
+                    <div className="font-bold text-slate-100">{backupPreview.products}</div>
+                    <div className="text-[10px] text-slate-400">পণ্য</div>
+                  </div>
+                  <div className="bg-slate-900 rounded-lg p-2 text-center">
+                    <div className="font-bold text-slate-100">{backupPreview.invoices}</div>
+                    <div className="text-[10px] text-slate-400">ইনভয়েস</div>
+                  </div>
+                  <div className="bg-slate-900 rounded-lg p-2 text-center">
+                    <div className="font-bold text-slate-100">{backupPreview.customers}</div>
+                    <div className="text-[10px] text-slate-400">কাস্টমার</div>
+                  </div>
+                </div>
+              </div>
+            )}
             <div className="flex items-center justify-end gap-3 pt-2">
               <button
-                onClick={() => setRestoreConfirmModal(false)}
+                onClick={() => {
+                  setRestoreConfirmModal(false);
+                  setParsedBackupPayload(null);
+                  setBackupPreview(null);
+                }}
                 className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-semibold"
               >
                 বাতিল

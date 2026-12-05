@@ -11,10 +11,8 @@ export interface SupabaseConfig {
 
 const SUPABASE_CONFIG_KEY = 'thai_pos_supabase_config';
 
-export const DEFAULT_SUPABASE_URL =
-  import.meta.env.VITE_SUPABASE_URL || 'https://yowcmycyukdvboohtqgq.supabase.co';
-export const DEFAULT_SUPABASE_ANON_KEY =
-  import.meta.env.VITE_SUPABASE_ANON_KEY || 'sb_publishable_znJ_zF0bzIiZkCUCFXbKbw_ucprsqTt';
+export const DEFAULT_SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || '';
+export const DEFAULT_SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
 
 export function getSupabaseConfig(): SupabaseConfig {
   const saved = localStorage.getItem(SUPABASE_CONFIG_KEY);

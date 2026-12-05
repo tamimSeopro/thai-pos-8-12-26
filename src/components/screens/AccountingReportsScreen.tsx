@@ -20,10 +20,20 @@ import {
   Archive,
   Sparkles,
   RefreshCw,
+  Settings,
+  Send,
+  EyeOff,
+  Cloud,
+  AlertTriangle,
 } from 'lucide-react';
-import { Invoice, Expense, Product, Customer, AutoReportSnapshot, Store } from '../../types';
+import { Invoice, Expense, Product, Customer, AutoReportSnapshot, Store, CloudSyncSettings } from '../../types';
 import { api } from '../../lib/api';
 import { autoReportService } from '../../lib/autoReportService';
+import {
+  cloudSyncService,
+  isCloudSyncAdmin,
+  SNAPSHOTS_UPDATED_EVENT,
+} from '../../lib/cloudSyncService';
 import { usePermissions } from '../../context/PermissionsContext';
 import { useLanguage } from '../../context/LanguageContext';
 import { StatCard } from '../common/StatCard';
@@ -33,7 +43,8 @@ import { downloadElementAsPDF, printElementDirectly } from '../../lib/pdfHelper'
 import { SingleInvoiceModal } from '../common/SingleInvoiceModal';
 
 export const AccountingReportsScreen: React.FC = () => {
-  const { activeStoreId, activeStoreName, permissions } = usePermissions();
+  const { activeStoreId, activeStoreName, permissions, role } = usePermissions();
+  const canManageCloudSync = isCloudSyncAdmin(role);
   const { t } = useLanguage();
 
   const [invoices, setInvoices] = useState<Invoice[]>([]);
@@ -43,11 +54,23 @@ export const AccountingReportsScreen: React.FC = () => {
   const [storeInfo, setStoreInfo] = useState<Store | null>(null);
   const [loading, setLoading] = useState(true);
 
-  // 12-Hour Auto Report Snapshots State
+  // Auto Report Snapshots State
   const [autoSnapshots, setAutoSnapshots] = useState<AutoReportSnapshot[]>([]);
   const [showAutoSnapshotModal, setShowAutoSnapshotModal] = useState(false);
   const [autoRunning, setAutoRunning] = useState(false);
   const [autoMsg, setAutoMsg] = useState<string | null>(null);
+  const [autoMsgType, setAutoMsgType] = useState<'success' | 'error'>('success');
+
+  // Cloud Sync (Google Apps Script Sheet & Gmail) State
+  const [cloudSettings, setCloudSettings] = useState<CloudSyncSettings>(() =>
+    cloudSyncService.getSettings()
+  );
+  const [showSyncSettingsForm, setShowSyncSettingsForm] = useState(false);
+  const [syncUrlInput, setSyncUrlInput] = useState(() => cloudSyncService.getSettings().webAppUrl);
+  const [syncSecretInput, setSyncSecretInput] = useState(() => cloudSyncService.getSettings().secretKey);
+  const [showSecretKey, setShowSecretKey] = useState(false);
+  const [sendingTest, setSendingTest] = useState(false);
+  const [resendingId, setResendingId] = useState<string | null>(null);
 
 
   // Full Financial Report Print Modal
@@ -102,15 +125,14 @@ export const AccountingReportsScreen: React.FC = () => {
       const list = autoReportService.getSnapshots(activeStoreId);
       setAutoSnapshots(list);
 
-      // Check if 12 hours passed and trigger auto backup
+      // Check if 24 hours passed and trigger auto backup
       const newSnap = await autoReportService.checkAndRunAutoSnapshot(
         activeStoreId,
         activeStoreName || 'Thai Glass Store'
       );
       if (newSnap) {
         setAutoSnapshots(autoReportService.getSnapshots(activeStoreId));
-        setAutoMsg('১২ ঘণ্টা পূর্ণ হওয়ায় স্বয়ংক্রিয় ব্যাকআপ স্ন্যাপশট সফলভাবে সংরক্ষিত হয়েছে!');
-        setTimeout(() => setAutoMsg(null), 5000);
+        showAutoToast('২৪ ঘণ্টা পূর্ণ হওয়ায় স্বয়ংক্রিয় ব্যাকআপ স্ন্যাপশট সফলভাবে সংরক্ষিত হয়েছে!', 'success', 5000);
       }
     } catch (e) {
       console.error(e);
@@ -125,8 +147,7 @@ export const AccountingReportsScreen: React.FC = () => {
       await autoReportService.generateSnapshot(activeStoreId, activeStoreName || 'Thai Glass Store');
       const list = autoReportService.getSnapshots(activeStoreId);
       setAutoSnapshots(list);
-      setAutoMsg('১২-ঘণ্টার রিপো‌র্ট স্ন্যাপশট এখনই সেভ করা হয়েছে!');
-      setTimeout(() => setAutoMsg(null), 4000);
+      showAutoToast('২৪-ঘণ্টার রিপোর্ট স্ন্যাপশট এখনই সেভ করা হয়েছে!', 'success', 4000);
     } catch (e) {
       console.error(e);
     } finally {
@@ -141,8 +162,92 @@ export const AccountingReportsScreen: React.FC = () => {
   };
 
 
+  const showAutoToast = (text: string, type: 'success' | 'error' = 'success', duration = 4500) => {
+    setAutoMsgType(type);
+    setAutoMsg(text);
+    setTimeout(() => setAutoMsg(null), duration);
+  };
+
+  const handleToggleCloudSync = () => {
+    if (!isCloudSyncAdmin(role)) return;
+    const res = cloudSyncService.saveSettings({ enabled: !cloudSettings.enabled }, role);
+    if (res.success && res.settings) {
+      setCloudSettings(res.settings);
+      showAutoToast(
+        res.settings.enabled ? 'ক্লাউড সিঙ্ক চালু করা হয়েছে।' : 'ক্লাউড সিঙ্ক বন্ধ করা হয়েছে।',
+        'success',
+        3000
+      );
+      if (res.settings.enabled && res.settings.secretKey.trim()) {
+        void cloudSyncService.retryPendingSnapshots().then(() => {
+          setAutoSnapshots(autoReportService.getSnapshots(activeStoreId));
+        });
+      }
+    } else {
+      showAutoToast(res.message, 'error');
+    }
+  };
+
+  const handleSaveCloudSettings = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isCloudSyncAdmin(role)) return;
+    const res = cloudSyncService.saveSettings(
+      {
+        webAppUrl: syncUrlInput,
+        secretKey: syncSecretInput,
+      },
+      role
+    );
+    if (res.success && res.settings) {
+      setCloudSettings(res.settings);
+      setSyncUrlInput(res.settings.webAppUrl);
+      setSyncSecretInput(res.settings.secretKey);
+      setShowSyncSettingsForm(false);
+      showAutoToast(res.message, 'success');
+      if (res.settings.enabled && res.settings.secretKey.trim()) {
+        void cloudSyncService.retryPendingSnapshots().then(() => {
+          setAutoSnapshots(autoReportService.getSnapshots(activeStoreId));
+        });
+      }
+    } else {
+      showAutoToast(res.message, 'error');
+    }
+  };
+
+  const handleSendTestSync = async () => {
+    if (!isCloudSyncAdmin(role)) return;
+    setSendingTest(true);
+    try {
+      const res = await cloudSyncService.sendTestPayload(role);
+      showAutoToast(res.message, res.success ? 'success' : 'error', 5000);
+    } finally {
+      setSendingTest(false);
+    }
+  };
+
+  const handleResendSnapshot = async (snap: AutoReportSnapshot) => {
+    if (!isCloudSyncAdmin(role)) return;
+    setResendingId(snap.id);
+    try {
+      const res = await cloudSyncService.syncSnapshot(snap, { force: true, userRole: role });
+      setAutoSnapshots(autoReportService.getSnapshots(activeStoreId));
+      showAutoToast(res.message, res.success ? 'success' : 'error', 4500);
+    } finally {
+      setResendingId(null);
+    }
+  };
+
   useEffect(() => {
     loadData();
+  }, [activeStoreId]);
+
+  // Refresh snapshot list live if background cloud sync completes
+  useEffect(() => {
+    const handleSnapshotsUpdated = () => {
+      setAutoSnapshots(autoReportService.getSnapshots(activeStoreId));
+    };
+    window.addEventListener(SNAPSHOTS_UPDATED_EVENT, handleSnapshotsUpdated);
+    return () => window.removeEventListener(SNAPSHOTS_UPDATED_EVENT, handleSnapshotsUpdated);
   }, [activeStoreId]);
 
   // ESC Key listener to close active PDF / Report modals
@@ -434,10 +539,10 @@ export const AccountingReportsScreen: React.FC = () => {
           <button
             onClick={() => setShowAutoSnapshotModal(true)}
             className="flex items-center gap-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold px-3.5 py-2 rounded-xl text-xs transition shadow-md shadow-amber-950/40 relative"
-            title="View 12-Hour Auto Saved Financial Report Snapshots"
+            title="View 24-Hour Auto Saved Financial Report Snapshots"
           >
             <Clock className="w-4 h-4 text-slate-950 animate-pulse" />
-            <span>১২-ঘণ্টা অটো সেভ ({autoSnapshots.length})</span>
+            <span>২৪-ঘণ্টা অটো সেভ ({autoSnapshots.length})</span>
             {autoSnapshots.length > 0 && (
               <span className="w-2 h-2 rounded-full bg-emerald-950 absolute -top-0.5 -right-0.5 animate-ping" />
             )}
@@ -1534,30 +1639,46 @@ export const AccountingReportsScreen: React.FC = () => {
         </div>
       )}
 
-      {/* 12-Hour Auto Reports Archive Modal */}
+      {/* 24-Hour Auto Reports Archive Modal (Table Format + Excel Export) */}
       {showAutoSnapshotModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-md">
-          <div className="w-full max-w-3xl bg-slate-900 border border-amber-500/30 rounded-2xl shadow-2xl flex flex-col max-h-[90vh] overflow-hidden animate-fadeIn">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/80 backdrop-blur-sm">
+          <div className="w-full max-w-6xl bg-slate-900 border border-amber-500/30 rounded-2xl shadow-2xl flex flex-col max-h-[90vh] overflow-hidden animate-fadeIn">
             {/* Modal Header */}
-            <div className="p-4 bg-slate-900/90 border-b border-slate-800 flex items-center justify-between">
+            <div className="p-4 bg-slate-900/90 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-3">
                 <div className="p-2.5 rounded-xl bg-amber-500/10 text-amber-400 border border-amber-500/30">
                   <Archive className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-bold text-slate-100 flex items-center gap-2">
-                    <span>১২-ঘণ্টা অটো-ব্যাকআপ রিপোর্ট আর্কাইভ (Auto Report Snapshots)</span>
+                  <h3 className="text-sm font-bold text-slate-100 flex items-center gap-2 flex-wrap">
+                    <span>২৪-ঘণ্টা অটো-ব্যাকআপ রিপোর্ট আর্কাইভ (Auto Report Snapshots)</span>
                     <span className="bg-emerald-500/10 text-emerald-400 text-[10px] px-2 py-0.5 rounded-full border border-emerald-500/30">
-                      ১০০% ফ্রি
+                      প্রতি ২৪ ঘণ্টা পর পর
                     </span>
                   </h3>
                   <p className="text-xs text-slate-400">
-                    প্রতি ১২ ঘণ্টা পর পর নতুন মেমো, বিক্রি, খরচ ও লাভের হিসাব স্বয়ংক্রিয়ভাবে সেভ হয়ে থাকে
+                    প্রতি ২৪ ঘণ্টা পর পর নতুন মেমো, ক্যাশ কালেকশন, বাকি, খরচ ও নিট লাভের হিসাব টেবিল আকারে স্বয়ংক্রিয়ভাবে সেভ হয়
                   </p>
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                {autoSnapshots.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      autoReportService.exportAllToExcel(
+                        autoSnapshots,
+                        activeStoreName || 'Thai Glass Store'
+                      )
+                    }
+                    className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-md shadow-emerald-950/30"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span>সব রিপোর্ট Excel ডাউনলোড</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={handleManualAutoSnapshot}
@@ -1577,23 +1698,168 @@ export const AccountingReportsScreen: React.FC = () => {
               </div>
             </div>
 
+            {/* Cloud Sync Controls Bar (Top of Archive Popup) */}
+            <div className="px-4 py-2.5 bg-slate-950/70 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2.5 flex-wrap">
+                {/* Cloud Sync On/Off Toggle */}
+                <button
+                  type="button"
+                  onClick={handleToggleCloudSync}
+                  disabled={!canManageCloudSync}
+                  className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition ${
+                    cloudSettings.enabled
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                      : 'bg-slate-800/80 border-slate-700 text-slate-400'
+                  } ${!canManageCloudSync ? 'opacity-70 cursor-not-allowed' : 'hover:brightness-110'}`}
+                  title="Cloud Sync (Google Sheet & Gmail) On/Off"
+                >
+                  <Cloud className="w-3.5 h-3.5" />
+                  <span>ক্লাউড সিঙ্ক: {cloudSettings.enabled ? 'চালু (ON)' : 'বন্ধ (OFF)'}</span>
+                  <span
+                    className={`w-7 h-4 rounded-full relative inline-flex items-center transition-colors ${
+                      cloudSettings.enabled ? 'bg-emerald-500' : 'bg-slate-600'
+                    }`}
+                  >
+                    <span
+                      className={`w-3 h-3 rounded-full bg-slate-950 transition-transform ${
+                        cloudSettings.enabled ? 'translate-x-3.5' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </span>
+                </button>
+
+                {/* Secret Key Missing Warning Badge */}
+                {!cloudSettings.secretKey.trim() && (
+                  <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[11px] font-bold">
+                    ⚠ সিক্রেট কী সেট করা হয়নি
+                  </span>
+                )}
+              </div>
+
+              {/* Admin-Only Sync Settings & Test Controls */}
+              {canManageCloudSync && (
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const latest = cloudSyncService.getSettings();
+                      setSyncUrlInput(latest.webAppUrl);
+                      setSyncSecretInput(latest.secretKey);
+                      setShowSyncSettingsForm((prev) => !prev);
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition ${
+                      showSyncSettingsForm
+                        ? 'bg-sky-500/20 border-sky-500/40 text-sky-300'
+                        : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200'
+                    }`}
+                  >
+                    <Settings className="w-3.5 h-3.5" />
+                    <span>সিঙ্ক সেটিংস</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleSendTestSync}
+                    disabled={sendingTest || !cloudSettings.secretKey.trim()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 disabled:opacity-50 disabled:cursor-not-allowed border border-sky-500/35 text-sky-300 text-[11px] font-bold transition"
+                  >
+                    <Send className={`w-3.5 h-3.5 ${sendingTest ? 'animate-pulse' : ''}`} />
+                    <span>{sendingTest ? 'পাঠানো হচ্ছে...' : 'টেস্ট পাঠান (Send Test)'}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Collapsible Admin-Only Cloud Sync Settings Form */}
+            {canManageCloudSync && showSyncSettingsForm && (
+              <form
+                onSubmit={handleSaveCloudSettings}
+                className="px-4 py-3 bg-slate-950 border-b border-slate-800 space-y-3"
+              >
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                      Google Apps Script Web App URL
+                    </label>
+                    <input
+                      type="url"
+                      required
+                      value={syncUrlInput}
+                      onChange={(e) => setSyncUrlInput(e.target.value)}
+                      placeholder="https://script.google.com/macros/s/.../exec"
+                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 font-mono focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                      সিক্রেট কী (Secret Key)
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showSecretKey ? 'text' : 'password'}
+                        value={syncSecretInput}
+                        onChange={(e) => setSyncSecretInput(e.target.value)}
+                        placeholder="আপনার Apps Script Secret Key দিন"
+                        className="w-full bg-slate-900 border border-slate-700 rounded-lg pl-3 pr-9 py-1.5 text-xs text-slate-100 font-mono focus:outline-none focus:border-emerald-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowSecretKey((prev) => !prev)}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-200"
+                        title={showSecretKey ? 'Hide secret' : 'Show secret'}
+                      >
+                        {showSecretKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowSyncSettingsForm(false)}
+                    className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs font-semibold transition"
+                  >
+                    বাতিল
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-3.5 py-1.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-lg text-xs font-bold transition"
+                  >
+                    সংরক্ষণ করুন (Save)
+                  </button>
+                </div>
+              </form>
+            )}
+
             {/* Notification message */}
             {autoMsg && (
-              <div className="bg-emerald-500/10 border-b border-emerald-500/30 px-4 py-2.5 text-xs font-semibold text-emerald-300 flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+              <div
+                className={`border-b px-4 py-2.5 text-xs font-semibold flex items-center gap-2 ${
+                  autoMsgType === 'error'
+                    ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                    : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                }`}
+              >
+                {autoMsgType === 'error' ? (
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                ) : (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                )}
                 <span>{autoMsg}</span>
               </div>
             )}
 
             {/* Body */}
-            <div className="p-4 overflow-y-auto space-y-4 flex-1">
+            <div className="p-4 overflow-y-auto flex-1">
               {autoSnapshots.length === 0 ? (
                 <div className="text-center py-12 space-y-3 bg-slate-950/50 rounded-2xl border border-dashed border-slate-800">
                   <Clock className="w-10 h-10 text-slate-600 mx-auto animate-pulse" />
                   <div>
-                    <p className="text-sm font-bold text-slate-300">এখনো কোনো ১২-ঘণ্টার সেভড স্ন্যাপশট নেই!</p>
+                    <p className="text-sm font-bold text-slate-300">এখনো কোনো ২৪-ঘণ্টার সেভড স্ন্যাপশট নেই!</p>
                     <p className="text-xs text-slate-500 mt-1">
-                      প্রতি ১২ ঘণ্টা পর পর অটোমেটিক সেভ হবে অথবা উপরের кнопка চাপুন।
+                      প্রতি ২৪ ঘণ্টা পর পর অটোমেটিক সেভ হবে অথবা উপরের বাটনে ক্লিক করুন।
                     </p>
                   </div>
                   <button
@@ -1606,75 +1872,164 @@ export const AccountingReportsScreen: React.FC = () => {
                   </button>
                 </div>
               ) : (
-                <div className="space-y-3">
-                  {autoSnapshots.map((snap) => (
-                    <div
-                      key={snap.id}
-                      className="bg-slate-950 border border-slate-800 hover:border-amber-500/40 rounded-xl p-4 transition space-y-3"
-                    >
-                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-900 pb-2.5">
-                        <div className="flex items-center gap-2">
-                          <span className="w-2 h-2 rounded-full bg-amber-400" />
-                          <h4 className="text-xs font-bold text-slate-200">{snap.periodLabel}</h4>
-                          <span className="text-[10px] text-slate-500 font-mono">
-                            ({new Date(snap.timestamp).toLocaleTimeString()})
-                          </span>
-                        </div>
-
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => autoReportService.exportToCSV(snap)}
-                            className="px-2.5 py-1 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded-lg text-[11px] font-bold transition flex items-center gap-1"
+                <div className="overflow-x-auto border border-slate-800 rounded-xl bg-slate-950">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-900/90 text-slate-300 border-b border-slate-800 text-[11px] uppercase tracking-wide">
+                        <th className="py-3 px-3 text-center font-bold">#</th>
+                        <th className="py-3 px-3 font-bold min-w-[200px]">তারিখ ও ২৪-ঘণ্টা সময়সীমা</th>
+                        <th className="py-3 px-3 text-center font-bold">নতুন মেমো</th>
+                        <th className="py-3 px-3 text-center font-bold">খরচ এন্ট্রি</th>
+                        <th className="py-3 px-3 text-right font-bold">ক্যাশ কালেকশন</th>
+                        <th className="py-3 px-3 text-right font-bold">নতুন বাকি</th>
+                        <th className="py-3 px-3 text-right font-bold">বাকি আদায়</th>
+                        <th className="py-3 px-3 text-right font-bold">ক্রয়মূল্য (COGS)</th>
+                        <th className="py-3 px-3 text-right font-bold">মোট খরচ</th>
+                        <th className="py-3 px-3 text-right font-bold">নিট লাভ</th>
+                        <th className="py-3 px-3 text-center font-bold">অ্যাকশন</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/80">
+                      {autoSnapshots.map((snap, index) => (
+                        <tr
+                          key={snap.id}
+                          className="hover:bg-slate-900/60 transition-colors"
+                        >
+                          <td className="py-3 px-3 text-center font-mono text-slate-500">
+                            {index + 1}
+                          </td>
+                          <td className="py-3 px-3">
+                            <div className="font-bold text-slate-200 flex items-center gap-1.5">
+                              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />
+                              <span>{snap.periodLabel}</span>
+                            </div>
+                            <div className="flex items-center flex-wrap gap-1.5 mt-0.5">
+                              <span className="text-[10px] text-slate-500 font-mono">
+                                {new Date(snap.startTime).toLocaleDateString('en-GB')} →{' '}
+                                {new Date(snap.endTime || snap.timestamp).toLocaleString('en-GB', {
+                                  day: '2-digit',
+                                  month: '2-digit',
+                                  year: 'numeric',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
+                              </span>
+                              {snap.syncStatus === 'pending' ? (
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-300 text-[10px] font-semibold">
+                                  ⏳ পাঠানো বাকি
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[10px] font-semibold">
+                                  ☁ Google Sheet-এ সেভ হয়েছে
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 text-center font-semibold text-slate-200">
+                            {snap.newInvoicesCount} টি
+                          </td>
+                          <td className="py-3 px-3 text-center text-slate-300">
+                            {snap.newExpensesCount} টি
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono font-bold text-emerald-400">
+                            ৳{fmtNum(snap.totalRevenue)}
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono text-amber-300">
+                            ৳{fmtNum(snap.newDueAmount)}
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono text-sky-400">
+                            ৳{fmtNum(snap.dueCollected)}
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono text-slate-300">
+                            ৳{fmtNum(snap.totalCost)}
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono text-rose-400">
+                            ৳{fmtNum(snap.totalExpenses)}
+                          </td>
+                          <td
+                            className={`py-3 px-3 text-right font-mono font-bold ${
+                              snap.netProfit >= 0 ? 'text-emerald-300' : 'text-rose-400'
+                            }`}
                           >
-                            <Download className="w-3.5 h-3.5" />
-                            <span>ডাউনলোড Excel/CSV</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteSnapshot(snap.id)}
-                            className="p-1 text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 rounded transition"
-                            title="Delete snapshot"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-
-                      {/* Snapshot Metrics Grid */}
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-                        <div className="bg-slate-900 p-2.5 rounded-lg border border-slate-800/80">
-                          <span className="text-[10px] text-slate-400 block">নতুন মেমো:</span>
-                          <span className="font-bold text-slate-200">{snap.newInvoicesCount} টি</span>
-                        </div>
-                        <div className="bg-slate-900 p-2.5 rounded-lg border border-slate-800/80">
-                          <span className="text-[10px] text-slate-400 block">ক্যাশ কালেকশন:</span>
-                          <span className="font-bold text-emerald-400 font-mono">৳{fmtNum(snap.totalRevenue)}</span>
-                        </div>
-                        <div className="bg-slate-900 p-2.5 rounded-lg border border-slate-800/80">
-                          <span className="text-[10px] text-slate-400 block">মোট খরচ:</span>
-                          <span className="font-bold text-rose-400 font-mono">৳{fmtNum(snap.totalExpenses)}</span>
-                        </div>
-                        <div className="bg-slate-900 p-2.5 rounded-lg border border-slate-800/80">
-                          <span className="text-[10px] text-slate-400 block">নিট আনুমানিক লাভ:</span>
-                          <span className="font-bold text-amber-300 font-mono">৳{fmtNum(snap.netProfit)}</span>
-                        </div>
-                      </div>
-
-                      <div className="text-[11px] text-slate-400 italic bg-slate-900/50 p-2 rounded-lg border border-slate-900">
-                        📌 {snap.summaryText}
-                      </div>
-                    </div>
-                  ))}
+                            ৳{fmtNum(snap.netProfit)}
+                          </td>
+                          <td className="py-3 px-3">
+                            <div className="flex items-center justify-center gap-1.5">
+                              {canManageCloudSync && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleResendSnapshot(snap)}
+                                  disabled={resendingId === snap.id}
+                                  className="px-2 py-1 bg-sky-500/10 hover:bg-sky-500/20 disabled:opacity-50 text-sky-300 border border-sky-500/30 rounded-lg text-[11px] font-bold transition flex items-center gap-1 whitespace-nowrap"
+                                  title="আবার পাঠান (Resend)"
+                                >
+                                  <Send className={`w-3 h-3 ${resendingId === snap.id ? 'animate-pulse' : ''}`} />
+                                  <span>{resendingId === snap.id ? '...' : 'আবার পাঠান (Resend)'}</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => autoReportService.exportToExcel(snap)}
+                                className="px-2.5 py-1 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded-lg text-[11px] font-bold transition flex items-center gap-1 whitespace-nowrap"
+                                title="Download Excel (.xls)"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                <span>Excel</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteSnapshot(snap.id)}
+                                className="p-1.5 text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 rounded-lg transition"
+                                title="Delete snapshot"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                    <tfoot>
+                      <tr className="bg-slate-900 border-t-2 border-slate-700 font-bold text-slate-100">
+                        <td colSpan={2} className="py-3 px-3 text-right text-amber-300">
+                          সর্বমোট ({autoSnapshots.length} টি স্ন্যাপশট):
+                        </td>
+                        <td className="py-3 px-3 text-center">
+                          {autoSnapshots.reduce((s, a) => s + (a.newInvoicesCount || 0), 0)} টি
+                        </td>
+                        <td className="py-3 px-3 text-center">
+                          {autoSnapshots.reduce((s, a) => s + (a.newExpensesCount || 0), 0)} টি
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono text-emerald-400">
+                          ৳{fmtNum(autoSnapshots.reduce((s, a) => s + (a.totalRevenue || 0), 0))}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono text-amber-300">
+                          ৳{fmtNum(autoSnapshots.reduce((s, a) => s + (a.newDueAmount || 0), 0))}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono text-sky-400">
+                          ৳{fmtNum(autoSnapshots.reduce((s, a) => s + (a.dueCollected || 0), 0))}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono text-slate-300">
+                          ৳{fmtNum(autoSnapshots.reduce((s, a) => s + (a.totalCost || 0), 0))}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono text-rose-400">
+                          ৳{fmtNum(autoSnapshots.reduce((s, a) => s + (a.totalExpenses || 0), 0))}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono text-emerald-300">
+                          ৳{fmtNum(autoSnapshots.reduce((s, a) => s + (a.netProfit || 0), 0))}
+                        </td>
+                        <td className="py-3 px-3" />
+                      </tr>
+                    </tfoot>
+                  </table>
                 </div>
               )}
             </div>
 
             {/* Footer */}
             <div className="p-3 bg-slate-900 border-t border-slate-800 flex items-center justify-between">
-              <span className="text-[11px] text-slate-500">
-                মোট সেভকৃত স্ন্যাপশট: {autoSnapshots.length} টি
+              <span className="text-[11px] text-slate-400">
+                মোট সেভকৃত ২৪-ঘণ্টা স্ন্যাপশট: <strong className="text-slate-200">{autoSnapshots.length}</strong> টি
               </span>
               <button
                 type="button"

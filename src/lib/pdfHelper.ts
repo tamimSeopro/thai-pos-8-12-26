@@ -1,6 +1,3 @@
-// @ts-ignore
-import html2pdf from 'html2pdf.js';
-
 /**
  * Enhanced PDF and Print Helper for Thai Glass POS & Inventory
  * Supports direct crisp PDF rendering across deployments and safe browser printing.
@@ -602,8 +599,17 @@ export const printElementDirectly = (elementId: string, title?: string) => {
 /**
  * Displays feedback toast during PDF compilation & download.
  */
+function ensureSpinKeyframes() {
+  if (typeof document === 'undefined' || document.getElementById('pdf-toast-keyframes')) return;
+  const style = document.createElement('style');
+  style.id = 'pdf-toast-keyframes';
+  style.textContent = '@keyframes spinPdf { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }';
+  document.head.appendChild(style);
+}
+
 function showPdfToast(status: 'loading' | 'success' | 'error', message?: string) {
   if (typeof document === 'undefined') return;
+  ensureSpinKeyframes();
   let toastEl = document.getElementById('pdf-download-toast');
   if (!toastEl) {
     toastEl = document.createElement('div');
@@ -616,28 +622,51 @@ function showPdfToast(status: 'loading' | 'success' | 'error', message?: string)
     document.body.appendChild(toastEl);
   }
 
+  toastEl.replaceChildren();
+
   if (status === 'loading') {
-    toastEl.innerHTML = `
-      <div style="display:flex;align-items:center;gap:12px;background:#0f172a;color:#f8fafc;padding:12px 20px;border-radius:10px;box-shadow:0 10px 25px rgba(0,0,0,0.5);border:1px solid #334155;font-family:sans-serif;font-size:14px;">
-        <div style="width:18px;height:18px;border:2px solid #38bdf8;border-top-color:transparent;border-radius:50%;animation:spinPdf 1s linear infinite;"></div>
-        <div>
-          <div style="font-weight:600;color:#38bdf8;">${message || 'PDF তৈরি হচ্ছে (Generating PDF)...'}</div>
-          <div style="font-size:12px;color:#94a3b8;">অনুগ্রহ করে অপেক্ষা করুন...</div>
-        </div>
-      </div>
-      <style>@keyframes spinPdf { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }</style>
-    `;
+    const box = document.createElement('div');
+    box.style.cssText =
+      'display:flex;align-items:center;gap:12px;background:#0f172a;color:#f8fafc;padding:12px 20px;border-radius:10px;box-shadow:0 10px 25px rgba(0,0,0,0.5);border:1px solid #334155;font-family:sans-serif;font-size:14px;';
+
+    const spinner = document.createElement('div');
+    spinner.style.cssText =
+      'width:18px;height:18px;border:2px solid #38bdf8;border-top-color:transparent;border-radius:50%;animation:spinPdf 1s linear infinite;';
+
+    const textWrap = document.createElement('div');
+    const title = document.createElement('div');
+    title.style.cssText = 'font-weight:600;color:#38bdf8;';
+    title.textContent = message || 'PDF তৈরি হচ্ছে (Generating PDF)...';
+
+    const sub = document.createElement('div');
+    sub.style.cssText = 'font-size:12px;color:#94a3b8;';
+    sub.textContent = 'অনুগ্রহ করে অপেক্ষা করুন...';
+
+    textWrap.append(title, sub);
+    box.append(spinner, textWrap);
+    toastEl.appendChild(box);
     toastEl.style.display = 'block';
   } else if (status === 'error') {
-    toastEl.innerHTML = `
-      <div style="display:flex;align-items:center;gap:12px;background:#450a0a;color:#fecaca;padding:12px 20px;border-radius:10px;box-shadow:0 10px 25px rgba(0,0,0,0.5);border:1px solid #dc2626;font-family:sans-serif;font-size:14px;">
-        <span style="font-size:18px;">⚠️</span>
-        <div>
-          <div style="font-weight:600;color:#f87171;">প্রিন্ট নোটিফিকেশন</div>
-          <div style="font-size:12px;color:#fca5a5;">${message || 'সরাসরি PDF ডাউনলোড করা সম্ভব হয়নি। প্রিন্ট ডায়ালগ ওপেন করা হয়েছে...'}</div>
-        </div>
-      </div>
-    `;
+    const box = document.createElement('div');
+    box.style.cssText =
+      'display:flex;align-items:center;gap:12px;background:#450a0a;color:#fecaca;padding:12px 20px;border-radius:10px;box-shadow:0 10px 25px rgba(0,0,0,0.5);border:1px solid #dc2626;font-family:sans-serif;font-size:14px;';
+
+    const icon = document.createElement('span');
+    icon.style.fontSize = '18px';
+    icon.textContent = '⚠️';
+
+    const textWrap = document.createElement('div');
+    const title = document.createElement('div');
+    title.style.cssText = 'font-weight:600;color:#f87171;';
+    title.textContent = 'প্রিন্ট নোটিফিকেশন';
+
+    const sub = document.createElement('div');
+    sub.style.cssText = 'font-size:12px;color:#fca5a5;';
+    sub.textContent = message || 'সরাসরি PDF ডাউনলোড করা সম্ভব হয়নি। প্রিন্ট ডায়ালগ ওপেন করা হয়েছে...';
+
+    textWrap.append(title, sub);
+    box.append(icon, textWrap);
+    toastEl.appendChild(box);
     toastEl.style.display = 'block';
     setTimeout(() => {
       if (toastEl && document.body.contains(toastEl)) {
@@ -713,7 +742,12 @@ export const downloadElementAsPDF = async (elementId: string, filename: string):
     wrapper.appendChild(clone);
     document.body.appendChild(wrapper);
 
-    await html2pdf().set(opt).from(clone).save();
+    // Dynamically load html2pdf.js only when user requests a PDF export
+    // @ts-ignore
+    const html2pdfModule: any = await import('html2pdf.js');
+    const html2pdfFn = html2pdfModule.default || html2pdfModule;
+
+    await html2pdfFn().set(opt).from(clone).save();
     showPdfToast('success');
     return true;
   } catch (err) {

@@ -40,7 +40,6 @@ interface PermissionsContextType {
   unlockAccount: (targetUserId: string) => Promise<{ success: boolean; message: string }>;
   toggle2FA: (userId: string, enabled: boolean) => Promise<{ success: boolean; message: string }>;
   getAllUsers: () => Promise<StoredUser[]>;
-  loginAsPreset: (presetRole: Role) => void;
   logout: () => void;
   DEFAULT_MOCK_USERS: User[];
 }
@@ -266,36 +265,6 @@ export const PermissionsProvider: React.FC<{ children: React.ReactNode }> = ({ c
     return getStoredUsers();
   };
 
-  const loginAsPreset = async (presetRole: Role) => {
-    setImpersonatedStore(null);
-    let targetUsername = 'storeadmin';
-    if (presetRole === 'super_admin') {
-      targetUsername = 'superadmin';
-    } else if (presetRole === 'moderator') {
-      targetUsername = 'rahim_staff';
-    }
-    const res = await authenticateUser(targetUsername, presetRole === 'moderator' ? 'staff123' : 'admin123');
-    if (res.success && res.user) {
-      setCurrentUser(res.user);
-      try {
-        recordStaffLogin(res.user);
-      } catch (e) {
-        console.error('Attendance preset login log error:', e);
-      }
-    } else if (res.requires2FA && res.tempUserId) {
-      // If 2FA enabled for preset, verify with generated code or preset
-      const verifyRes = await verify2FACode(res.tempUserId, res.generatedOtp || '123456');
-      if (verifyRes.success && verifyRes.user) {
-        setCurrentUser(verifyRes.user);
-        try {
-          recordStaffLogin(verifyRes.user);
-        } catch (e) {
-          console.error('Attendance preset 2FA login log error:', e);
-        }
-      }
-    }
-  };
-
   const logout = () => {
     if (currentUser) {
       try {
@@ -331,7 +300,6 @@ export const PermissionsProvider: React.FC<{ children: React.ReactNode }> = ({ c
         unlockAccount,
         toggle2FA,
         getAllUsers,
-        loginAsPreset,
         logout,
         DEFAULT_MOCK_USERS,
       }}

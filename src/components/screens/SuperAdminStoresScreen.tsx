@@ -735,7 +735,7 @@ export const SuperAdminStoresScreen: React.FC<SuperAdminStoresScreenProps> = ({ 
               </span>
             </div>
             <p className="font-mono text-slate-200 text-[11px] bg-slate-900 p-2 rounded border border-slate-800 break-all">
-              {getSupabaseConfig().supabaseUrl || 'https://yowcmycyukdvboohtqgq.supabase.co'}
+              {getSupabaseConfig().supabaseUrl || 'কনফিগার করা হয়নি (Environment-এ VITE_SUPABASE_URL সেট করুন)'}
             </p>
           </div>
 

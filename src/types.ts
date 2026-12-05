@@ -178,11 +178,19 @@ export type ScreenId =
   | 'backup_reset'
   | 'super_admin_stores';
 
+export type SnapshotSyncStatus = 'pending' | 'synced';
+
+export interface CloudSyncSettings {
+  webAppUrl: string;
+  secretKey: string;
+  enabled: boolean;
+}
+
 export interface AutoReportSnapshot {
   id: string;
   storeId: string;
   storeName: string;
-  periodLabel: string; // e.g. "12-Hour Snapshot"
+  periodLabel: string; // e.g. "24-Hour Snapshot"
   timestamp: string;
   startTime: string;
   endTime: string;
@@ -196,6 +204,8 @@ export interface AutoReportSnapshot {
   newInvoicesCount: number;
   newExpensesCount: number;
   summaryText: string;
+  syncStatus?: SnapshotSyncStatus;
+  syncedAt?: string;
 }
 
 export type AttendanceStatusType = 'present' | 'late' | 'half_day' | 'leave';
